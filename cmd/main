@@ -1,0 +1,120 @@
+#!/bin/bash
+
+# 飞牛 NAS 三个目录:
+# /var/apps/wol-lite/          - 系统目录 (cmd, config, wizard)
+# /volX/@appcenter/wol-lite/   - 应用目录 (web.py, ui/, app/ 前缀被去掉)
+# /volX/@appdata/wol-lite/     - 数据目录 (TRIM_PKGVAR, 可写, 含 devices.json)
+
+APP_CENTER_DIR="${TRIM_PKGVAR/@appdata/@appcenter}"
+
+LOG_FILE="${TRIM_PKGVAR}/info.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+
+PYBIN="/usr/bin/python3"
+SCRIPT="${APP_CENTER_DIR}/web.py"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> ${LOG_FILE}
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+
+    local port=58101
+    APP_DIR="$(cd "$(dirname "$(dirname "$0")")" && pwd)"
+    MANIFEST_FILE="${APP_DIR}/manifest"
+
+    if [ -f "$MANIFEST_FILE" ]; then
+        local parsed_port=$(grep -E '^service_port\s*=' "$MANIFEST_FILE" | awk -F '=' '{print $2}' | tr -d ' ' | tr -d '\r')
+        if [ -n "$parsed_port" ]; then
+            port=$parsed_port
+        fi
+    fi
+
+    log_msg "Starting wol-lite (python3 web.py) on port ${port}..."
+    ${PYBIN} "${SCRIPT}" --port ${port} >> ${LOG_FILE} 2>&1 &
+    printf "%s" "$!" > ${PID_FILE}
+    return 0
+}
+
+stop_process() {
+    log_msg "Stopping process ..."
+
+    if [ -r "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+
+        log_msg "pid=${pid}"
+        if ! check_process "${pid}"; then
+            rm -f "${PID_FILE}"
+            log_msg "remove pid file 1"
+            return
+        fi
+
+        log_msg "send TERM signal to PID:${pid}..."
+        kill -TERM ${pid} >> ${LOG_FILE} 2>&1
+
+        local count=0
+        while check_process "${pid}" && [ $count -lt 10 ]; do
+            sleep 1
+            count=$((count + 1))
+            log_msg "waiting process terminal... (${count}s/10s)"
+        done
+
+        if check_process "${pid}"; then
+            log_msg "send KILL signal to PID:${pid}..."
+            kill -KILL "${pid}"
+            sleep 1
+            rm -f "${PID_FILE}"
+        else
+            log_msg "process killed... "
+        fi
+    fi
+
+    return 0
+}
+
+check_process() {
+    local pid=$1
+    if kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            return 0
+        else
+            rm -f "${PID_FILE}"
+        fi
+    fi
+
+    return 1
+}
+
+case $1 in
+start)
+    # exit 0 if success, exit 1 if failed
+    start_process
+    ;;
+stop)
+    # exit 0 if success, exit 1 if failed
+    stop_process
+    ;;
+status)
+    # exit 0 if running, exit 3 if not running
+    if status; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+*)
+    exit 1
+    ;;
+esac

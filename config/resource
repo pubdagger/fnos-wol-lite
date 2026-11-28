@@ -1,0 +1,28 @@
+{
+    "data-share":
+    {
+        "shares":
+        [
+            {
+                "name": "wol-lite",
+                "permission":
+                {
+                    "rw":
+                    [
+                        "wol-lite"
+                    ]
+                }
+            },
+            {
+                "name": "wol-lite/data",
+                "permission":
+                {
+                    "rw":
+                    [
+                        "wol-lite"
+                    ]
+                }
+            }
+        ]
+    }
+}

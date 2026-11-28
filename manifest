@@ -1,0 +1,11 @@
+appname               = wol-lite
+version               = 1.1.1
+display_name          = 极简唤醒
+desc                  = 极简局域网唤醒：界面增删改主机+一键魔法包；在线状态只读 ARP、不周期扫描局域网；服务仅监听 127.0.0.1，经飞牛门户鉴权访问。
+platform              = x86
+source                = thirdparty
+maintainer            = lead
+os_min_version        = 0.9.0
+desktop_uidir         = ui
+desktop_applaunchname = wol-lite.Application
+service_port          = 58101

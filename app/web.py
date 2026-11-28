@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# wol-lite — 极简 Wake-on-LAN 后端（仅标准库，零周期扫描）
+# 监听 127.0.0.1，只允许飞牛门户 index.cgi 反代访问
+import argparse
+import json
+import os
+import re
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+UI_DIR = os.path.join(APP_DIR, "ui")
+MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+LOCK = threading.Lock()  # devices.json 读改写互斥
+
+# 首次运行且 TRIM_PKGVAR/devices.json 不存在时播种空清单，由界面“添加主机”维护。
+# 条目格式示例：{"ip": "192.168.1.204", "mac": "AA:BB:CC:DD:EE:FF", "hostname": "PC-02"}
+DEFAULT_DEVICES: list = []
+
+
+def devices_file():
+    base = os.environ.get("TRIM_PKGVAR") or APP_DIR
+    return os.path.join(base, "devices.json")
+
+
+def load_devices():
+    try:
+        with open(devices_file(), encoding="utf-8") as f:
+            devs = json.load(f)
+        if isinstance(devs, list):  # 空清单也是合法状态（界面可删到空）
+            return devs
+        print("devices.json not a list, fallback to defaults", flush=True)
+    except FileNotFoundError:
+        try:  # 播种默认清单，之后以文件为准
+            with open(devices_file(), "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_DEVICES, f, ensure_ascii=False)
+        except OSError:
+            pass
+    except Exception as e:
+        print(f"devices.json error: {e}", flush=True)
+    return [dict(d) for d in DEFAULT_DEVICES]
+
+
+def normalize_mac(raw):
+    """兼容 aa:bb:cc:dd:ee:ff / aa-bb-... / aabb.ccdd.eeff / 12位连续 → 大写冒号标准格式；非法返回 None。"""
+    core = re.sub(r"[:\-\.\s]", "", str(raw or "").strip().upper())
+    if not re.fullmatch(r"[0-9A-F]{12}", core):
+        return None
+    return ":".join(core[i:i + 2] for i in range(0, 12, 2))
+
+
+def valid_ip(s):
+    p = str(s or "").split(".")
+    return len(p) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in p)
+
+
+def save_devices(devs):
+    path = devices_file()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(devs, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)  # 原子替换，避免写一半时读到坏 JSON
+
+
+def arp_mac_set():
+    """被动读 /proc/net/arp，返回在线 MAC 集合。绝不主动发包。"""
+    macs = set()
+    try:
+        with open("/proc/net/arp", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                p = line.split()
+                if len(p) >= 4 and p[3] != "00:00:00:00:00:00":
+                    macs.add(p[3].lower())
+    except OSError:
+        pass
+    return macs
+
+
+def send_magic(mac):
+    """标准魔法包：FF*6 + MAC*16，广播 9 与 7 端口各发一次。"""
+    macb = bytes.fromhex(mac.replace(":", ""))
+    pkt = b"\xff" * 6 + macb * 16
+    sent = []
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(2)
+    try:
+        for port in (9, 7):
+            s.sendto(pkt, ("255.255.255.255", port))
+            sent.append(f"255.255.255.255:{port}")
+    finally:
+        s.close()
+    return sent
+
+
+def probe(devs):
+    """手动刷新专用：只给清单内设备各发 1 个 UDP 探测包（触发 ARP 解析），扫的是设备不是全网段。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(0.5)
+    try:
+        for d in devs:
+            ip = d.get("ip")
+            if ip:
+                try:
+                    s.sendto(b"\0", (ip, 9))
+                except OSError:
+                    pass
+    finally:
+        s.close()
+
+
+def devices_with_status():
+    online = arp_mac_set()
+    out = []
+    for d in load_devices():
+        o = dict(d)
+        o["online"] = str(d.get("mac", "")).lower() in online
+        out.append(o)
+    return out
+
+
+MIME = {
+    "html": "text/html; charset=utf-8",
+    "js": "application/javascript; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "png": "image/png",
+    "svg": "image/svg+xml",
+    "json": "application/json; charset=utf-8",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "wol-lite/1.1"
+
+    def _json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _static(self, rel):
+        rel = rel.strip("/") or "index.html"
+        path = os.path.normpath(os.path.join(UI_DIR, rel))
+        if not path.startswith(UI_DIR) or not os.path.isfile(path):
+            self.send_error(404)
+            return
+        ext = path.rsplit(".", 1)[-1].lower()
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", MIME.get(ext, "application/octet-stream"))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        p = self.path.split("?", 1)[0]
+        if p == "/api/devices":
+            self._json(200, devices_with_status())
+        elif p.startswith("/api/"):
+            self._json(404, {"error": "not found"})
+        else:
+            self._static(p)
+
+    def do_POST(self):
+        p = self.path.split("?", 1)[0]
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            ln = 0
+        raw = self.rfile.read(ln) if ln > 0 else b"{}"
+        try:
+            req = json.loads(raw or b"{}")
+        except Exception:
+            req = {}
+        if p == "/api/wake":
+            mac = str(req.get("mac") or "").strip()
+            if not MAC_RE.match(mac):
+                self._json(400, {"error": "bad mac"})
+                return
+            sent = send_magic(mac)
+            print(f"WOL sent to {mac} via {sent}", flush=True)
+            self._json(200, {"ok": True, "mac": mac, "sent": sent})
+        elif p == "/api/refresh":
+            probe(load_devices())
+            time.sleep(1.2)
+            self._json(200, devices_with_status())
+        elif p == "/api/add":
+            mac = normalize_mac(req.get("mac"))
+            if not mac:
+                self._json(400, {"error": "MAC 地址格式不正确"})
+                return
+            name = str(req.get("hostname") or req.get("name") or "").strip()[:40] or mac
+            ip = str(req.get("ip") or "").strip()
+            if ip and not valid_ip(ip):
+                self._json(400, {"error": "IP 地址格式不正确"})
+                return
+            with LOCK:
+                devs = load_devices()
+                if any(str(d.get("mac", "")).upper() == mac for d in devs):
+                    self._json(409, {"error": "该 MAC 已在清单中"})
+                    return
+                devs.append({"ip": ip, "mac": mac, "hostname": name})
+                save_devices(devs)
+            print(f"device added: {name} {ip} {mac}", flush=True)
+            self._json(200, devices_with_status())
+        elif p == "/api/update":
+            old = normalize_mac(req.get("old_mac"))
+            if not old:
+                self._json(400, {"error": "缺少原 MAC（定位用）"})
+                return
+            mac = normalize_mac(req.get("mac")) if req.get("mac") else old
+            if not mac:
+                self._json(400, {"error": "MAC 地址格式不正确"})
+                return
+            name = str(req.get("hostname") or req.get("name") or "").strip()[:40] or mac
+            ip = str(req.get("ip") or "").strip()
+            if ip and not valid_ip(ip):
+                self._json(400, {"error": "IP 地址格式不正确"})
+                return
+            with LOCK:
+                devs = load_devices()
+                idx = next((i for i, d in enumerate(devs) if str(d.get("mac", "")).upper() == old), None)
+                if idx is None:
+                    self._json(404, {"error": "设备不在清单中"})
+                    return
+                if mac != old and any(str(d.get("mac", "")).upper() == mac for i, d in enumerate(devs) if i != idx):
+                    self._json(409, {"error": "新 MAC 已被另一台设备占用"})
+                    return
+                devs[idx] = {"ip": ip, "mac": mac, "hostname": name}
+                save_devices(devs)
+            print(f"device updated: {old} -> {name} {ip} {mac}", flush=True)
+            self._json(200, devices_with_status())
+        elif p == "/api/delete":
+            mac = normalize_mac(req.get("mac"))
+            if not mac:
+                self._json(400, {"error": "MAC 地址格式不正确"})
+                return
+            with LOCK:
+                devs = load_devices()
+                keep = [d for d in devs if str(d.get("mac", "")).upper() != mac]
+                if len(keep) == len(devs):
+                    self._json(404, {"error": "设备不在清单中"})
+                    return
+                save_devices(keep)
+            print(f"device deleted: {mac}", flush=True)
+            self._json(200, devices_with_status())
+        else:
+            self._json(404, {"error": "not found"})
+
+    def log_message(self, fmt, *a):
+        print(f"{self.log_date_time_string()} {fmt % a}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=58101)
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"=== wol-lite listening on 127.0.0.1:{args.port} ===", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

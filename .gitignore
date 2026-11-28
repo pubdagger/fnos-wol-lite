@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.fpk
+devices.json
+*.log
+.DS_Store

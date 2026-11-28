@@ -1,0 +1,58 @@
+# 极简唤醒 (wol-lite)
+
+飞牛 fnOS 应用中心的轻量 Wake-on-LAN 插件。为替代「WOL 网络开机」而重写：**零周期局域网扫描**，**服务只监听 127.0.0.1**，API 无裸奔风险。
+
+## 为什么重写
+
+原版「WOL 网络开机」实测：每 20 秒对主机所在网段做一轮 UDP:9 全网扫描（约 1000 包/轮，且不受其设置项控制），Go 后端监听 `*:端口` 全接口、API 无鉴权——局域网内任何设备可直连读设备清单、发唤醒/关机指令。
+
+wol-lite 的做法：
+
+- 在线状态**被动读 `/proc/net/arp`**，不发包；
+- 唯一主动出站：手动"刷新状态"时给**清单内设备各发 1 个探测包**（唤醒后加速上线检测用），不扫段；
+- 魔法包只在点"唤醒"时发送（`FF×6 + MAC×16`，`255.255.255.255` 的 9/7 端口）；
+- Python 标准库服务绑定 `127.0.0.1`，外网/局域网其他机器无法直连 API；页面走飞牛门户登录态的 CGI 通道（`/cgi/ThirdParty/wol-lite/…`）。
+
+## 功能
+
+- 设备卡片列表、一键唤醒、30 秒自动轮询状态（纯读 ARP，无网络副作用）
+- 界面添加 / 编辑 / 删除主机：名称、IP（选填）、MAC；MAC 支持 `AA:BB:CC:DD:EE:FF`、`aa-bb-cc-dd-ee-ff`、`aabb.ccdd.eeff`、12 位连写，自动规范化
+- 设备清单存 NAS 数据目录，**仓库内不含任何主机信息**
+
+## 安装 / 升级
+
+下载 Releases 中的 `.fpk` → fnOS「应用中心 → 手动安装」。全新安装时清单为空，在界面添加主机即可。
+
+设备数据在 `/vol{N}/@appdata/wol-lite/devices.json`；**卸载会随应用中心删除数据目录**，需要保留请先备份此文件。升级不丢数据。
+
+## 自行构建
+
+1. 下载 [fnpack](https://developer.fnnas.com/docs/cli/fnpack/)（Linux/Windows/macOS 均有）
+2. 仓库根目录执行 `fnpack build --nosign` → 产出 `wol-lite.fpk`
+   - `--nosign` 为免签调试包，个人 fnOS 手动安装实测可用；
+   - 正式签名：在 [飞牛开发者平台](https://developer.fnnas.com) 注册、后台生成 CSR 下载证书后 `fnpack cert import -key developer.key -crt developer.crt`，再直接 `fnpack build`。
+3. `platform` 字段只接受 `x86 | arm | loongarch | risc-v | all`
+
+## 唤醒失败常见排查
+
+- BIOS/UEFI：开启 Wake on LAN / Power On by PCI-E / Soft LAN；部分主板需关闭 ErP 节能
+- 系统：Windows 网卡电源管理勾选"允许此设备唤醒计算机"；Linux `ethtool -s eth0 wol:g` 并写入开机脚本
+- 跨 VLAN/网段唤醒：`255.255.255.255` 有限定向广播问题，需在路由器/网关做转发器（如 OpenWrt 上 `wakeonlan` 指定子网定向广播）
+- 魔法包已发出 ≠ 一定开机：fnOS 无法确认网卡是否真的上电，页面提示仅代表"已发送"
+
+## 文件结构
+
+```
+manifest              包元信息（service_port 默认 58101）
+app/web.py            后端：ThreadingHTTPServer(127.0.0.1)，零第三方依赖
+app/ui/index.cgi      门户 CGI 反代（同老版插件模式）
+app/ui/index.html     单页界面
+app/ui/config         桌面入口定义
+cmd/main              start/stop/status 生命周期（照社区惯例）
+config/, wizard/      fnpack 必需件
+tools/icon_gen.py     图标生成脚本（可选，Pillow）
+```
+
+## 许可
+
+[MIT](LICENSE)

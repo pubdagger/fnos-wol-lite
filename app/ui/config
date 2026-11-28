@@ -1,0 +1,14 @@
+{
+    ".url": {
+        "wol-lite.Application": {
+            "title": "极简唤醒",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "url": "/cgi/ThirdParty/wol-lite/index.cgi/",
+            "allUsers": true,
+            "width": 800,
+            "height": 600
+        }
+    }
+}

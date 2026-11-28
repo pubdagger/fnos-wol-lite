@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>极简唤醒</title>
+<style>
+  :root { --bg:#101720; --card:#1a2430; --line:#2b3a4c; --txt:#dce6f2; --dim:#7d8fa4; --green:#2ecc71; --gray:#4a5a6b; --accent:#3b9eff; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--txt); font-family:system-ui,"Microsoft YaHei",sans-serif; min-height:100vh; padding:24px 16px; }
+  .wrap { max-width:760px; margin:0 auto; }
+  header { display:flex; align-items:center; justify-content:space-between; margin-bottom:18px; }
+  h1 { font-size:20px; font-weight:600; }
+  h1 small { color:var(--dim); font-size:12px; font-weight:400; margin-left:8px; }
+  button { border:0; border-radius:8px; cursor:pointer; font-size:14px; }
+  .btn-refresh { background:transparent; color:var(--accent); border:1px solid var(--accent); padding:7px 14px; }
+  .btn-refresh:disabled { opacity:.5; cursor:wait; }
+  .btn-add { background:var(--accent); color:#fff; padding:7px 14px; margin-right:8px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; position:relative; }
+  .form { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:14px; display:grid; gap:10px; }
+  .form b { font-size:14px; }
+  .form input { background:var(--bg); border:1px solid var(--line); border-radius:8px; color:var(--txt); padding:9px 12px; font-size:14px; }
+  .form input.bad { border-color:#ff6b6b; }
+  .frow { display:flex; gap:10px; }
+  .btn-save { background:var(--accent); color:#fff; padding:8px 18px; }
+  .btn-cancel { background:transparent; color:var(--dim); border:1px solid var(--line); padding:8px 18px; }
+  .edit, .del { position:absolute; top:8px; right:34px; width:22px; height:22px; line-height:20px; background:transparent; color:var(--dim); font-size:15px; border-radius:6px; padding:0; }
+  .del { right:8px; font-size:16px; }
+  .edit:hover { color:var(--accent); background:rgba(59,158,255,.12); }
+  .del:hover { color:#ff6b6b; background:rgba(255,107,107,.12); }
+  .name { font-size:16px; font-weight:600; display:flex; align-items:center; gap:8px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--gray); flex:none; }
+  .dot.on { background:var(--green); box-shadow:0 0 6px var(--green); }
+  .meta { color:var(--dim); font-size:12px; margin:10px 0 14px; line-height:1.7; word-break:break-all; }
+  .btn-wake { width:100%; background:var(--accent); color:#fff; padding:9px 0; }
+  .btn-wake:disabled { opacity:.55; cursor:wait; }
+  .toast { position:fixed; left:50%; bottom:34px; transform:translateX(-50%); background:#234; border:1px solid var(--line); color:var(--txt); padding:10px 18px; border-radius:8px; font-size:14px; opacity:0; transition:opacity .25s; pointer-events:none; }
+  .toast.show { opacity:1; }
+  .foot { color:var(--dim); font-size:12px; margin-top:20px; text-align:center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>⚡ 极简唤醒<small>零扫描 · 只发魔法包</small></h1>
+    <div>
+      <button class="btn-add" onclick="openAdd()">＋ 添加主机</button>
+      <button class="btn-refresh" id="refresh" onclick="refreshStatus()">刷新状态</button>
+    </div>
+  </header>
+  <div class="form" id="form" hidden>
+    <b id="formTitle">添加主机</b>
+    <input id="f-name" placeholder="名称，如 PC-02" maxlength="40">
+    <input id="f-ip" placeholder="IP（选填，用于状态显示与刷新探测），如 192.168.1.204" maxlength="15">
+    <input id="f-mac" placeholder="MAC，如 AA:BB:CC:DD:EE:FF（支持 - . 或连续写法）" maxlength="17">
+    <div class="frow">
+      <button class="btn-save" onclick="saveForm()">保存</button>
+      <button class="btn-cancel" onclick="closeForm()">取消</button>
+    </div>
+  </div>
+  <div class="grid" id="grid"></div>
+  <div class="foot">在线状态读自 ARP 表；“刷新”只给清单设备各发 1 个探测包，不扫全网段</div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2600);
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function render(devs) {
+  const g = document.getElementById('grid');
+  if (!devs.length) { g.innerHTML = '<div class="card">清单为空，点右上角“＋ 添加主机”</div>'; return; }
+  g.innerHTML = devs.map((d, i) => `
+    <div class="card">
+      <button class="edit" title="编辑" onclick="editDev(event, ${i})">✎</button>
+      <button class="del" title="删除" onclick="delDev(event, ${i})">×</button>
+      <div class="name"><span class="dot ${d.online ? 'on' : ''}"></span>${esc(d.hostname || d.mac)}</div>
+      <div class="meta">${esc(d.ip || '')}<br>${esc(d.mac)}</div>
+      <button class="btn-wake" id="w${i}" onclick="wake(${i}, this)" ${d.online ? 'disabled title="已在网"' : ''}>${d.online ? '已在网' : '唤醒'}</button>
+    </div>`).join('');
+  window._devs = devs;
+}
+async function load() {
+  try { render(await api('api/devices')); }
+  catch (e) { toast('加载失败: ' + e.message); }
+}
+async function wake(i, btn) {
+  const d = (window._devs || [])[i]; if (!d) return;
+  btn.disabled = true; btn.textContent = '发送中…';
+  try {
+    await api('api/wake', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) });
+    toast(`已唤醒 ${d.hostname || d.mac}（魔法包已发出，开机约需 1 分钟上线）`);
+    setTimeout(load, 8000);
+  } catch (e) { toast('唤醒失败: ' + e.message); btn.disabled = false; btn.textContent = '唤醒'; }
+}
+async function refreshStatus() {
+  const b = document.getElementById('refresh');
+  b.disabled = true; b.textContent = '刷新中…';
+  try { render(await api('api/refresh', { method: 'POST' })); }
+  catch (e) { toast('刷新失败: ' + e.message); }
+  b.disabled = false; b.textContent = '刷新状态';
+}
+// —— 主机增删改（表单模式：add 或 edit，edit 时记住原 MAC 用于定位）——
+let _editMac = null;   // null=添加模式；否则为被编辑设备的原 MAC
+const val = id => document.getElementById(id).value.trim();
+function openForm(title) {
+  document.getElementById('formTitle').textContent = title;
+  document.getElementById('form').hidden = false;
+  document.getElementById('f-mac').focus();
+}
+function fillForm(d) {
+  document.getElementById('f-name').value = d.hostname || '';
+  document.getElementById('f-ip').value = d.ip || '';
+  document.getElementById('f-mac').value = d.mac || '';
+}
+function closeForm() {
+  document.getElementById('form').hidden = true;
+  _editMac = null;
+  ['f-name', 'f-ip', 'f-mac'].forEach(id => document.getElementById(id).value = '');
+  ['f-name', 'f-ip', 'f-mac'].forEach(id => document.getElementById(id).classList.remove('bad'));
+}
+function openAdd() { closeForm(); _editMac = null; openForm('添加主机'); }
+function editDev(ev, i) {
+  const d = (window._devs || [])[i]; if (!d) return;
+  ev.stopPropagation();
+  closeForm(); _editMac = d.mac;
+  fillForm(d); openForm('编辑主机');
+}
+async function saveForm() {
+  const body = { hostname: val('f-name'), ip: val('f-ip'), mac: val('f-mac') };
+  const bad = [];
+  if (!body.mac) bad.push('f-mac');
+  ['f-ip', 'f-mac'].forEach(id => document.getElementById(id).classList.remove('bad'));
+  if (bad.length) { bad.forEach(id => document.getElementById(id).classList.add('bad')); toast('MAC 不能为空'); return; }
+  try {
+    let path;
+    if (_editMac) { body.old_mac = _editMac; path = 'api/update'; }
+    else path = 'api/add';
+    render(await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
+    toast(_editMac ? '已保存' : '已添加');
+    closeForm();
+  } catch (e) { toast('保存失败: ' + e.message); }
+}
+async function delDev(ev, i) {
+  const d = (window._devs || [])[i]; if (!d) return;
+  ev.stopPropagation();
+  if (!confirm(`删除主机 ${d.hostname || d.mac}？（仅从清单移除，不影响机器本身）`)) return;
+  try {
+    render(await api('api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) }));
+    toast('已删除');
+  } catch (e) { toast('删除失败: ' + e.message); }
+}
+load();
+setInterval(load, 30000);   // 纯读 ARP，无网络副作用
+</script>
+</body>
+</html>
