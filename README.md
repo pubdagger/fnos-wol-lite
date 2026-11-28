@@ -36,9 +36,9 @@ wol-lite 的做法：
 
 ## SSH 关机说明
 
-- 执行链：`systemctl poweroff || sudo -n systemctl poweroff || poweroff || sudo -n poweroff`，第一条成功即止；只发这一条命令，不探测操作系统
+- 执行链：`systemctl poweroff → sudo -n systemctl poweroff → sudo -S systemctl poweroff → poweroff → sudo -n poweroff → sudo -S poweroff`，第一条成功即止；只发这一条命令，不探测操作系统
 - 认证：界面填 SSH 密码即可。密码只存 NAS 上的 `devices.json`，API 只回 `ssh_pass_set` 布尔值——**密码只进不出**；服务与反代都在 127.0.0.1，密码不出这台机器。密码留空则尝试 SSH 密钥（BatchMode）
-- 非 root 建议用关机专用账号 + sudoers：`youruser ALL=(ALL) NOPASSWD: /usr/bin/systemctl poweroff`（路径以 `which systemctl` 为准）
+- **不需要 root 密码、也不需要开 root 登录**：sudo 要密码的场景，插件把 SSH 登录密码经 stdin 管道喂给 `sudo -S`（不落命令行，`ps` 看不到；前提是 sudo 密码与 SSH 密码相同，绝大多数家用机如此）。若走密钥登录（无密码），给非 root 配 sudoers：`youruser ALL=(ALL) NOPASSWD: /usr/bin/systemctl poweroff`（路径以 `which systemctl` 为准）
 - 首次连接按 `StrictHostKeyChecking=accept-new`（TOFU）自动记录主机密钥，存于 `@appdata/wol-lite/known_hosts`；主机重装导致密钥变化时需删掉对应行
 - SSH 退出码 255 且无认证/主机密钥/连接类报错时视为成功——会话常被关机本身掐断
 

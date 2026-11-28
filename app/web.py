@@ -114,7 +114,16 @@ def probe(devs):
         s.close()
 
 
-SHUTDOWN_CMD = "sh -c 'systemctl poweroff || sudo -n systemctl poweroff || poweroff || sudo -n poweroff'"
+def shutdown_cmd(has_pass):
+    """关机候选链：先试免密（NOPASSWD sudo / polkit），失败且有密码时用 stdin 喂 sudo -S；
+    末条不重定向，让最终失败原因（如 sudo 报错）能进 stderr 传回界面。"""
+    steps = ["systemctl poweroff", "sudo -n systemctl poweroff"]
+    if has_pass:
+        steps.append('sudo -S -p "" systemctl poweroff')
+    steps += ["poweroff", "sudo -n poweroff"]
+    if has_pass:
+        steps.append('sudo -S -p "" poweroff')
+    return "sh -c '" + " || ".join(f"{s} 2>/dev/null" for s in steps[:-1]) + " || " + steps[-1] + "'"
 
 
 def ssh_poweroff(dev):
@@ -136,9 +145,10 @@ def ssh_poweroff(dev):
             return "NAS 上未安装 sshpass，无法用密码关机"
         cmd = ["sshpass", "-e"] + cmd  # 密码经 SSH_PASS 环境变量传递，不落命令行
         env["SSHPASS"] = pwd
-    cmd += [f"{user}@{ip}", SHUTDOWN_CMD]
+    cmd += [f"{user}@{ip}", shutdown_cmd(bool(pwd))]
     try:
-        r = subprocess.run(cmd, timeout=25, capture_output=True, text=True, env=env)
+        r = subprocess.run(cmd, timeout=25, capture_output=True, text=True, env=env,
+                           input=(pwd + "\n") if pwd else None)
     except subprocess.TimeoutExpired:
         return "SSH 超时（25 秒）：主机可能没电或网络不通"
     except OSError as e:
@@ -149,6 +159,8 @@ def ssh_poweroff(dev):
     low = err.lower()
     if "permission denied" in low or "authentication failed" in low or "too many failures" in low:
         return "SSH 认证失败：请检查用户名/密码"
+    if "incorrect password" in low or "not in the sudoers" in low or "a password is required" in low or "try again" in low:
+        return "sudo 校验失败：sudo 密码不对或该用户无关机权限（sudo 密码一般与 SSH 登录密码相同）"
     if "identification has changed" in low:
         return "主机密钥已变化（known_hosts 冲突），需清理该条目后重试"
     if r.returncode == 255:
