@@ -69,7 +69,7 @@
     </div>
   </div>
   <div class="grid" id="grid"></div>
-  <div class="foot">在线状态读自 ARP 表；“刷新”只给清单设备各发 1 个探测包，不扫全网段；关机经 SSH 发送 poweroff 命令（Linux）</div>
+  <div class="foot">在线状态读自 ARP 表；“刷新”只给清单设备各发 1 个探测包，不扫全网段；关机后绿灯最长滞后约 2 分钟才转灰（ARP 老化），唤醒/关机后页面会自动追踪 3 分钟；关机经 SSH 发送 poweroff 命令（Linux）</div>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -111,7 +111,7 @@ async function wake(i, btn) {
   try {
     await api('api/wake', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) });
     toast(`已唤醒 ${d.hostname || d.mac}（魔法包已发出，开机约需 1 分钟上线）`);
-    setTimeout(load, 8000);
+    startWatch(d.mac, true, 180000);
   } catch (e) { toast('唤醒失败: ' + e.message); btn.disabled = false; btn.textContent = '唤醒'; }
 }
 async function sd(i, btn) {
@@ -121,7 +121,7 @@ async function sd(i, btn) {
   try {
     await api('api/shutdown', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) });
     toast(`已对 ${d.hostname || d.mac} 执行关机`);
-    setTimeout(load, 6000);
+    startWatch(d.mac, false, 240000);
   } catch (e) { toast('关机失败: ' + e.message); }
   btn.disabled = false; btn.textContent = '关机';
 }
@@ -194,6 +194,22 @@ async function delDev(ev, i) {
 }
 load();
 setInterval(load, 30000);   // 纯读 ARP，无网络副作用
+
+// —— 唤醒/关机后的自动追踪：每 10s 触发一次带探测的刷新，目标状态达成或 3 分钟超时即停 ——
+window._watch = window._watch || {};
+function startWatch(mac, expectOnline, ms) {
+  clearInterval(window._watch[mac]);
+  const t0 = Date.now();
+  window._watch[mac] = setInterval(async () => {
+    if (Date.now() - t0 > ms) { clearInterval(window._watch[mac]); return; }
+    try {
+      const devs = await api('api/refresh', { method: 'POST' });
+      render(devs);
+      const d = devs.find(x => x.mac === mac);
+      if (d && d.online === expectOnline) clearInterval(window._watch[mac]);
+    } catch (e) { /* 瞬断忽略，下轮再试 */ }
+  }, 10000);
+}
 </script>
 </body>
 </html>

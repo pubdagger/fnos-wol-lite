@@ -66,19 +66,26 @@ def save_devices(devs):
     os.replace(tmp, path)  # 原子替换，避免写一半时读到坏 JSON
 
 
-def arp_mac_set():
-    """被动读 /proc/net/arp，返回在线 MAC 集合。绝不主动发包。"""
-    macs = set()
+def arp_tables():
+    """被动读 /proc/net/arp，返回 (在线MAC集合, FAILED且无MAC的IP集合)。绝不主动发包。"""
+    online, failed = set(), set()
     try:
         with open("/proc/net/arp", encoding="utf-8") as f:
             next(f, None)
             for line in f:
                 p = line.split()
-                if len(p) >= 4 and p[3] != "00:00:00:00:00:00":
-                    macs.add(p[3].lower())
+                if len(p) >= 4:
+                    if p[3] == "00:00:00:00:00:00":
+                        failed.add(p[0])
+                    else:
+                        online.add(p[3].lower())
     except OSError:
         pass
-    return macs
+    return online, failed
+
+
+def arp_mac_set():
+    return arp_tables()[0]
 
 
 def send_magic(mac):
@@ -272,8 +279,18 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"shutdown sent to {dev.get('hostname', '')} {ip}", flush=True)
                 self._json(200, {"ok": True})
         elif p == "/api/refresh":
-            probe(load_devices())
-            time.sleep(1.2)
+            devs = load_devices()
+            probe(devs)
+            # 探测后智能短轮询：等 ARP 解析成功(在线)或转 FAILED(确认离线)即返回，最长 3.5s
+            targets = [d for d in devs if d.get("ip")]
+            deadline = time.time() + 3.5
+            while targets and time.time() < deadline:
+                online, failed = arp_tables()
+                targets = [d for d in targets
+                           if str(d.get("mac", "")).lower() not in online and d["ip"] not in failed]
+                if not targets:
+                    break
+                time.sleep(0.4)
             self._json(200, devices_with_status())
         elif p == "/api/add":
             mac = normalize_mac(req.get("mac"))
