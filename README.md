@@ -16,6 +16,7 @@ wol-lite 的做法：
 ## 功能
 
 - 设备卡片列表、一键唤醒、30 秒自动轮询状态（纯读 ARP，无网络副作用）
+- 远程关机（Linux）：卡片"关机"按钮经 SSH 执行 poweroff 链；不探测操作系统，非 Linux 主机点了也不会正常关机
 - 界面添加 / 编辑 / 删除主机：名称、IP（选填）、MAC；MAC 支持 `AA:BB:CC:DD:EE:FF`、`aa-bb-cc-dd-ee-ff`、`aabb.ccdd.eeff`、12 位连写，自动规范化
 - 设备清单存 NAS 数据目录，**仓库内不含任何主机信息**
 
@@ -32,6 +33,14 @@ wol-lite 的做法：
    - `--nosign` 为免签调试包，个人 fnOS 手动安装实测可用；
    - 正式签名：在 [飞牛开发者平台](https://developer.fnnas.com) 注册、后台生成 CSR 下载证书后 `fnpack cert import -key developer.key -crt developer.crt`，再直接 `fnpack build`。
 3. `platform` 字段只接受 `x86 | arm | loongarch | risc-v | all`
+
+## SSH 关机说明
+
+- 执行链：`systemctl poweroff || sudo -n systemctl poweroff || poweroff || sudo -n poweroff`，第一条成功即止；只发这一条命令，不探测操作系统
+- 认证：界面填 SSH 密码即可。密码只存 NAS 上的 `devices.json`，API 只回 `ssh_pass_set` 布尔值——**密码只进不出**；服务与反代都在 127.0.0.1，密码不出这台机器。密码留空则尝试 SSH 密钥（BatchMode）
+- 非 root 建议用关机专用账号 + sudoers：`youruser ALL=(ALL) NOPASSWD: /usr/bin/systemctl poweroff`（路径以 `which systemctl` 为准）
+- 首次连接按 `StrictHostKeyChecking=accept-new`（TOFU）自动记录主机密钥，存于 `@appdata/wol-lite/known_hosts`；主机重装导致密钥变化时需删掉对应行
+- SSH 退出码 255 且无认证/主机密钥/连接类报错时视为成功——会话常被关机本身掐断
 
 ## 唤醒失败常见排查
 

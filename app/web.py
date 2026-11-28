@@ -5,7 +5,9 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -112,11 +114,63 @@ def probe(devs):
         s.close()
 
 
+SHUTDOWN_CMD = "sh -c 'systemctl poweroff || sudo -n systemctl poweroff || poweroff || sudo -n poweroff'"
+
+
+def ssh_poweroff(dev):
+    """SSH 执行关机；成功返回 None，失败返回错误文本。
+
+    rc=255 且 stderr 无认证/主机密钥/连接类报错时视为成功——会话常被关机掐断。
+    """
+    ip = dev["ip"]
+    user = str(dev.get("ssh_user") or "").strip() or "root"
+    pwd = str(dev.get("ssh_pass") or "")
+    base = os.environ.get("TRIM_PKGVAR") or APP_DIR
+    cmd = ["ssh", "-o", "BatchMode=" + ("no" if pwd else "yes"),
+           "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "UserKnownHostsFile=" + os.path.join(base, "known_hosts"),
+           "-o", "ConnectTimeout=6", "-o", "NumberOfPasswordPrompts=1"]
+    env = dict(os.environ)
+    if pwd:
+        if not shutil.which("sshpass"):
+            return "NAS 上未安装 sshpass，无法用密码关机"
+        cmd = ["sshpass", "-e"] + cmd  # 密码经 SSH_PASS 环境变量传递，不落命令行
+        env["SSHPASS"] = pwd
+    cmd += [f"{user}@{ip}", SHUTDOWN_CMD]
+    try:
+        r = subprocess.run(cmd, timeout=25, capture_output=True, text=True, env=env)
+    except subprocess.TimeoutExpired:
+        return "SSH 超时（25 秒）：主机可能没电或网络不通"
+    except OSError as e:
+        return f"无法执行 ssh：{e}"
+    err = (r.stderr or "").strip()
+    if r.returncode == 0:
+        return None
+    low = err.lower()
+    if "permission denied" in low or "authentication failed" in low or "too many failures" in low:
+        return "SSH 认证失败：请检查用户名/密码"
+    if "identification has changed" in low:
+        return "主机密钥已变化（known_hosts 冲突），需清理该条目后重试"
+    if r.returncode == 255:
+        for k in ("connection refused", "timed out", "timeout", "no route", "not known", "host key verification failed"):
+            if k in low:
+                return err[:200]
+        return None  # 会话被关机掐断，视为已执行
+    return err[:200] or f"ssh 退出码 {r.returncode}"
+
+
+def sanitize(d):
+    """出 API 前脱敏：SSH 密码只进不出，界面靠 ssh_pass_set 布尔值判断。"""
+    o = dict(d)
+    o["ssh_pass_set"] = bool(o.pop("ssh_pass", ""))
+    return o
+
+
 def devices_with_status():
     online = arp_mac_set()
     out = []
     for d in load_devices():
-        o = dict(d)
+        o = sanitize(d)
         o["online"] = str(d.get("mac", "")).lower() in online
         out.append(o)
     return out
@@ -133,7 +187,7 @@ MIME = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "wol-lite/1.1"
+    server_version = "wol-lite/1.2"
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -186,6 +240,25 @@ class Handler(BaseHTTPRequestHandler):
             sent = send_magic(mac)
             print(f"WOL sent to {mac} via {sent}", flush=True)
             self._json(200, {"ok": True, "mac": mac, "sent": sent})
+        elif p == "/api/shutdown":
+            mac = normalize_mac(req.get("mac"))
+            if not mac:
+                self._json(400, {"error": "MAC 地址格式不正确"})
+                return
+            dev = next((d for d in load_devices() if str(d.get("mac", "")).upper() == mac), None)
+            if dev is None:
+                self._json(404, {"error": "设备不在清单中"})
+                return
+            ip = str(dev.get("ip") or "")
+            if not valid_ip(ip):
+                self._json(400, {"error": "该设备未填 IP，无法 SSH 关机"})
+                return
+            err = ssh_poweroff(dev)
+            if err:
+                self._json(502, {"error": err})
+            else:
+                print(f"shutdown sent to {dev.get('hostname', '')} {ip}", flush=True)
+                self._json(200, {"ok": True})
         elif p == "/api/refresh":
             probe(load_devices())
             time.sleep(1.2)
@@ -205,7 +278,14 @@ class Handler(BaseHTTPRequestHandler):
                 if any(str(d.get("mac", "")).upper() == mac for d in devs):
                     self._json(409, {"error": "该 MAC 已在清单中"})
                     return
-                devs.append({"ip": ip, "mac": mac, "hostname": name})
+                entry = {"ip": ip, "mac": mac, "hostname": name}
+                ssh_user = str(req.get("ssh_user") or "").strip()[:30]
+                ssh_pass = str(req.get("ssh_pass") or "")[:128]
+                if ssh_user:
+                    entry["ssh_user"] = ssh_user
+                if ssh_pass:
+                    entry["ssh_pass"] = ssh_pass
+                devs.append(entry)
                 save_devices(devs)
             print(f"device added: {name} {ip} {mac}", flush=True)
             self._json(200, devices_with_status())
@@ -232,7 +312,20 @@ class Handler(BaseHTTPRequestHandler):
                 if mac != old and any(str(d.get("mac", "")).upper() == mac for i, d in enumerate(devs) if i != idx):
                     self._json(409, {"error": "新 MAC 已被另一台设备占用"})
                     return
-                devs[idx] = {"ip": ip, "mac": mac, "hostname": name}
+                old_d = devs[idx]
+                entry = {"ip": ip, "mac": mac, "hostname": name}
+                ssh_user = str(req.get("ssh_user") or "").strip()[:30] or str(old_d.get("ssh_user") or "")
+                if req.get("clear_pass"):
+                    ssh_pass = ""
+                elif str(req.get("ssh_pass") or ""):
+                    ssh_pass = str(req["ssh_pass"])[:128]
+                else:
+                    ssh_pass = str(old_d.get("ssh_pass") or "")  # 留空=保留已存密码
+                if ssh_user:
+                    entry["ssh_user"] = ssh_user
+                if ssh_pass:
+                    entry["ssh_pass"] = ssh_pass
+                devs[idx] = entry
                 save_devices(devs)
             print(f"device updated: {old} -> {name} {ip} {mac}", flush=True)
             self._json(200, devices_with_status())

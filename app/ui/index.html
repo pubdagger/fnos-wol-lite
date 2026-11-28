@@ -33,8 +33,14 @@
   .dot { width:10px; height:10px; border-radius:50%; background:var(--gray); flex:none; }
   .dot.on { background:var(--green); box-shadow:0 0 6px var(--green); }
   .meta { color:var(--dim); font-size:12px; margin:10px 0 14px; line-height:1.7; word-break:break-all; }
-  .btn-wake { width:100%; background:var(--accent); color:#fff; padding:9px 0; }
+  .btn-wake { flex:1; background:var(--accent); color:#fff; padding:9px 0; }
   .btn-wake:disabled { opacity:.55; cursor:wait; }
+  .act { display:flex; gap:8px; }
+  .btn-sd { flex:none; background:transparent; border:1px solid #ffb454; color:#ffb454; padding:9px 14px; }
+  .btn-sd:hover:not(:disabled) { background:rgba(255,180,84,.12); }
+  .btn-sd:disabled { opacity:.4; cursor:default; }
+  .ck { color:var(--dim); font-size:13px; display:flex; align-items:center; gap:8px; }
+  .ck input { width:auto; padding:0; border:0; background:transparent; accent-color:var(--accent); }
   .toast { position:fixed; left:50%; bottom:34px; transform:translateX(-50%); background:#234; border:1px solid var(--line); color:var(--txt); padding:10px 18px; border-radius:8px; font-size:14px; opacity:0; transition:opacity .25s; pointer-events:none; }
   .toast.show { opacity:1; }
   .foot { color:var(--dim); font-size:12px; margin-top:20px; text-align:center; }
@@ -43,7 +49,7 @@
 <body>
 <div class="wrap">
   <header>
-    <h1>⚡ 极简唤醒<small>零扫描 · 只发魔法包</small></h1>
+    <h1>⚡ 极简唤醒<small>零扫描 · 唤醒 / SSH 关机</small></h1>
     <div>
       <button class="btn-add" onclick="openAdd()">＋ 添加主机</button>
       <button class="btn-refresh" id="refresh" onclick="refreshStatus()">刷新状态</button>
@@ -54,13 +60,16 @@
     <input id="f-name" placeholder="名称，如 PC-02" maxlength="40">
     <input id="f-ip" placeholder="IP（选填，用于状态显示与刷新探测），如 192.168.1.204" maxlength="15">
     <input id="f-mac" placeholder="MAC，如 AA:BB:CC:DD:EE:FF（支持 - . 或连续写法）" maxlength="17">
+    <input id="f-sshuser" placeholder="SSH 用户（关机用，默认 root，选填）" maxlength="30">
+    <input id="f-sshpass" type="password" autocomplete="new-password" placeholder="SSH 密码（关机用，选填；留空=尝试密钥登录）" maxlength="128">
+    <label id="f-clearwrap" class="ck" hidden><input type="checkbox" id="f-clearpass">清除已保存的 SSH 密码</label>
     <div class="frow">
       <button class="btn-save" onclick="saveForm()">保存</button>
       <button class="btn-cancel" onclick="closeForm()">取消</button>
     </div>
   </div>
   <div class="grid" id="grid"></div>
-  <div class="foot">在线状态读自 ARP 表；“刷新”只给清单设备各发 1 个探测包，不扫全网段</div>
+  <div class="foot">在线状态读自 ARP 表；“刷新”只给清单设备各发 1 个探测包，不扫全网段；关机经 SSH 发送 poweroff 命令（Linux）</div>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -85,7 +94,10 @@ function render(devs) {
       <button class="del" title="删除" onclick="delDev(event, ${i})">×</button>
       <div class="name"><span class="dot ${d.online ? 'on' : ''}"></span>${esc(d.hostname || d.mac)}</div>
       <div class="meta">${esc(d.ip || '')}<br>${esc(d.mac)}</div>
-      <button class="btn-wake" id="w${i}" onclick="wake(${i}, this)" ${d.online ? 'disabled title="已在网"' : ''}>${d.online ? '已在网' : '唤醒'}</button>
+      <div class="act">
+        <button class="btn-wake" id="w${i}" onclick="wake(${i}, this)" ${d.online ? 'disabled title="已在网"' : ''}>${d.online ? '已在网' : '唤醒'}</button>
+        ${d.ip ? `<button class="btn-sd" id="s${i}" onclick="sd(${i}, this)" title="SSH 关机（Linux）">关机</button>` : ''}
+      </div>
     </div>`).join('');
   window._devs = devs;
 }
@@ -101,6 +113,17 @@ async function wake(i, btn) {
     toast(`已唤醒 ${d.hostname || d.mac}（魔法包已发出，开机约需 1 分钟上线）`);
     setTimeout(load, 8000);
   } catch (e) { toast('唤醒失败: ' + e.message); btn.disabled = false; btn.textContent = '唤醒'; }
+}
+async function sd(i, btn) {
+  const d = (window._devs || [])[i]; if (!d) return;
+  if (!confirm(`确认向 ${d.hostname || d.mac} 发送 SSH 关机？`)) return;
+  btn.disabled = true; btn.textContent = '关机中…';
+  try {
+    await api('api/shutdown', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) });
+    toast(`已对 ${d.hostname || d.mac} 执行关机`);
+    setTimeout(load, 6000);
+  } catch (e) { toast('关机失败: ' + e.message); }
+  btn.disabled = false; btn.textContent = '关机';
 }
 async function refreshStatus() {
   const b = document.getElementById('refresh');
@@ -121,12 +144,19 @@ function fillForm(d) {
   document.getElementById('f-name').value = d.hostname || '';
   document.getElementById('f-ip').value = d.ip || '';
   document.getElementById('f-mac').value = d.mac || '';
+  document.getElementById('f-sshuser').value = d.ssh_user || '';
+  document.getElementById('f-sshpass').value = '';
+  document.getElementById('f-clearwrap').hidden = !d.ssh_pass_set;
+  if (d.ssh_pass_set) document.getElementById('f-sshpass').placeholder = '已保存密码（留空不修改，勾选可清除）';
 }
 function closeForm() {
   document.getElementById('form').hidden = true;
   _editMac = null;
-  ['f-name', 'f-ip', 'f-mac'].forEach(id => document.getElementById(id).value = '');
+  ['f-name', 'f-ip', 'f-mac', 'f-sshuser', 'f-sshpass'].forEach(id => document.getElementById(id).value = '');
   ['f-name', 'f-ip', 'f-mac'].forEach(id => document.getElementById(id).classList.remove('bad'));
+  document.getElementById('f-clearpass').checked = false;
+  document.getElementById('f-clearwrap').hidden = true;
+  document.getElementById('f-sshpass').placeholder = 'SSH 密码（关机用，选填；留空=尝试密钥登录）';
 }
 function openAdd() { closeForm(); _editMac = null; openForm('添加主机'); }
 function editDev(ev, i) {
@@ -136,7 +166,10 @@ function editDev(ev, i) {
   fillForm(d); openForm('编辑主机');
 }
 async function saveForm() {
-  const body = { hostname: val('f-name'), ip: val('f-ip'), mac: val('f-mac') };
+  const body = { hostname: val('f-name'), ip: val('f-ip'), mac: val('f-mac'), ssh_user: val('f-sshuser') };
+  const pw = document.getElementById('f-sshpass').value;
+  if (pw) body.ssh_pass = pw;
+  if (document.getElementById('f-clearpass').checked) body.clear_pass = true;
   const bad = [];
   if (!body.mac) bad.push('f-mac');
   ['f-ip', 'f-mac'].forEach(id => document.getElementById(id).classList.remove('bad'));
