@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 # wol-lite — 极简 Wake-on-LAN 后端（仅标准库，零周期扫描）
 # 监听 127.0.0.1，只允许飞牛门户 index.cgi 反代访问
+#
+# 在线判定（v1.3.0）：TCP 连接探测（判断主机是否“活着”）+ 后台读 /proc/net/arp（算 MAC、抓新开机）。
+# 不用 ARP 缓存判定在线——Linux 对已失效的邻居条目会把旧 MAC 报成 REACHABLE，
+# 设备关机后绿灯会一直挂着（v1.2 的 bug）。
 import argparse
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -15,7 +20,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 UI_DIR = os.path.join(APP_DIR, "ui")
 MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-LOCK = threading.Lock()  # devices.json 读改写互斥
+LOCK = threading.Lock()          # devices.json 读改写互斥
+CACHE_LOCK = threading.Lock()
+CACHE = {}                       # mac -> {"online": bool, "ts": float}
+BG = {"started": False, "last": 0.0}
+PORT = 58101
 
 # 首次运行且 TRIM_PKGVAR/devices.json 不存在时播种空清单，由界面“添加主机”维护。
 # 条目格式示例：{"ip": "192.168.1.204", "mac": "AA:BB:CC:DD:EE:FF", "hostname": "PC-02"}
@@ -67,7 +76,10 @@ def save_devices(devs):
 
 
 def arp_tables():
-    """被动读 /proc/net/arp，返回 (在线MAC集合, FAILED且无MAC的IP集合)。绝不主动发包。"""
+    """被动读 /proc/net/arp，返回 (在线MAC集合, FAILED且无MAC的IP集合)。绝不主动发包。
+
+    只用于“MAC ↔ IP”对应关系和发现新开机设备；不能用来判定在线（见文件头说明）。
+    """
     online, failed = set(), set()
     try:
         with open("/proc/net/arp", encoding="utf-8") as f:
@@ -82,10 +94,6 @@ def arp_tables():
     except OSError:
         pass
     return online, failed
-
-
-def arp_mac_set():
-    return arp_tables()[0]
 
 
 def send_magic(mac):
@@ -105,10 +113,98 @@ def send_magic(mac):
     return sent
 
 
+TCP_CANDIDATE_PORTS = (22, 445, 3389, 5900, 139, 80, 8000, 8080, 3000, 5000,
+                       8123, 9090, 32400, 5700, 5800, 8888)
+SYN_SENT_WAIT = 2.2   # 丢包时最长等多久
+
+
+def tcp_probe(ip, port):
+    """探测单个 TCP 端口。返回 "open" / "refused"(主机在，端口关) / "timeout" / "unreachable"。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setblocking(False)
+    t0 = time.time()
+    try:
+        err = s.connect_ex((ip, port))       # 非阻塞连接，立刻返回 EINPROGRESS
+        if err in (111,):
+            return "refused"
+        if err in (113, 101, 100):
+            return "unreachable"
+        deadline = t0 + SYN_SENT_WAIT
+        while time.time() < deadline:
+            try:
+                _, w, x = select.select([], [s], [s], 0.05)
+            except (OSError, ValueError):
+                return "timeout"
+            if w or x:
+                err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err == 0:
+                    return "open"
+                if err == 111:
+                    return "refused"
+                if err in (113, 101, 100):
+                    return "unreachable"
+                return "timeout"
+        return "timeout"
+    finally:
+        s.close()
+
+
+def tcp_alive(ip, ports=None):
+    """在线判定：连着清单顺序试若干 TCP 端口，得出结论即返回。返回 (alive, reason)。
+
+    - 连上 = 活着
+    - 被拒(ECONNREFUSED) = 主机活着但端口没开
+    - 不可达(ENETUNREACH) = 不在线
+    - 超时 = 不可判定，换下一个端口；试满几个都是超时则判离线
+    真开着的主机即使过滤端口也会立刻回 RST / ICMP，不会拖满 2.2 秒；
+    丢包关机的机器则是 SYN_SENT 一直挂到超时。
+    """
+    todo = list(ports or []) + [p for p in TCP_CANDIDATE_PORTS if p not in (ports or [])]
+    timeouts = 0
+    tried = 0
+    for port in todo[:8]:
+        tried += 1
+        r = tcp_probe(ip, port)
+        if r == "open":
+            return True, f"tcp {port} 可连"
+        if r == "refused":
+            return True, f"tcp {port} 被拒（主机在线）"
+        if r == "unreachable":
+            return False, "网络不可达"
+        timeouts += 1
+        if timeouts >= 3:
+            break
+    if tried and timeouts == tried:
+        return False, f"探测包无响应（{tried} 个端口超时）"
+    return False, "无响应"
+
+
+def online_of(dev):
+    """给定设备条目，实际探测其在线状态。"""
+    ip = str(dev.get("ip") or "")
+    if not valid_ip(ip):
+        return False
+    ok, _why = tcp_alive(ip)
+    return ok
+
+
+def statuses(devs=None):
+    """返回 {mac: online}；后台字段每 10 秒刷新一次，不随请求即时探测。"""
+    devs = load_devices() if devs is None else devs
+    _ensure_background(devs)
+    now = time.time()
+    out = {}
+    with CACHE_LOCK:
+        for d in devs:
+            mac = str(d.get("mac", "")).lower()
+            ent = CACHE.get(mac)
+            out[mac] = bool(ent and ent["online"] and now - ent["ts"] < 120)
+    return out
+
+
 def probe(devs):
-    """手动刷新专用：只给清单内设备各发 1 个 UDP 探测包（触发 ARP 解析），扫的是设备不是全网段。"""
+    """手动刷新用：只给清单内设备各发 1 个 UDP 探测包（唤醒后加速 ARP 解析）。扫的是设备，不是全网段。"""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(0.5)
     try:
         for d in devs:
             ip = d.get("ip")
@@ -119,6 +215,46 @@ def probe(devs):
                     pass
     finally:
         s.close()
+
+
+def _refresh_cache(devs):
+    devs = [d for d in devs if valid_ip(d.get("ip"))]
+    if not devs:
+        return
+    res = {}
+
+    def work(d):
+        res[str(d.get("mac", "")).lower()] = online_of(d)
+
+    threads = [threading.Thread(target=work, args=(d,), daemon=True) for d in devs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=SYN_SENT_WAIT * 4 + 5)
+    now = time.time()
+    with CACHE_LOCK:
+        for mac, ok in res.items():
+            CACHE[mac] = {"online": ok, "ts": now}
+
+
+def _bg_loop():
+    """后台巡检：每 10 秒探测一次清单设备，顺带读 ARP 发现新开机（把 MAC 挂回 IP）。"""
+    while True:
+        try:
+            devs = load_devices()
+            if devs:
+                _refresh_cache(devs)
+            arp_tables()
+        except Exception as e:  # 后台线程不得死
+            print(f"bg loop error: {e}", flush=True)
+        time.sleep(10)
+
+
+def _ensure_background(devs):
+    if BG["started"] or not any(valid_ip(d.get("ip")) for d in devs):
+        return
+    BG["started"] = True
+    threading.Thread(target=_bg_loop, daemon=True).start()
 
 
 def shutdown_cmd(has_pass):
@@ -186,11 +322,12 @@ def sanitize(d):
 
 
 def devices_with_status():
-    online = arp_mac_set()
+    devs = load_devices()
+    st = statuses(devs)
     out = []
-    for d in load_devices():
+    for d in devs:
         o = sanitize(d)
-        o["online"] = str(d.get("mac", "")).lower() in online
+        o["online"] = st.get(str(d.get("mac", "")).lower(), False)
         out.append(o)
     return out
 
@@ -206,7 +343,7 @@ MIME = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "wol-lite/1.2"
+    server_version = "wol-lite/1.3"
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -281,17 +418,19 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/refresh":
             devs = load_devices()
             probe(devs)
-            # 探测后智能短轮询：等 ARP 解析成功(在线)或转 FAILED(确认离线)即返回，最长 3.5s
-            targets = [d for d in devs if d.get("ip")]
-            deadline = time.time() + 3.5
-            while targets and time.time() < deadline:
-                online, failed = arp_tables()
-                targets = [d for d in targets
-                           if str(d.get("mac", "")).lower() not in online and d["ip"] not in failed]
-                if not targets:
-                    break
-                time.sleep(0.4)
+            threading.Thread(target=_refresh_cache, args=(devs,), daemon=True).start()
             self._json(200, devices_with_status())
+        elif p == "/api/probe":
+            # 单台设备的即时探测（前端追踪用）
+            mac = normalize_mac(req.get("mac"))
+            dev = next((d for d in load_devices() if str(d.get("mac", "")).upper() == mac), None)
+            if dev is None:
+                self._json(404, {"error": "设备不在清单中"})
+                return
+            ok = online_of(dev)
+            with CACHE_LOCK:
+                CACHE[str(dev.get("mac", "")).lower()] = {"online": ok, "ts": time.time()}
+            self._json(200, {"mac": dev.get("mac"), "online": ok})
         elif p == "/api/add":
             mac = normalize_mac(req.get("mac"))
             if not mac:
@@ -370,6 +509,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(404, {"error": "设备不在清单中"})
                     return
                 save_devices(keep)
+            with CACHE_LOCK:
+                CACHE.pop(mac.lower(), None)
             print(f"device deleted: {mac}", flush=True)
             self._json(200, devices_with_status())
         else:
@@ -380,9 +521,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global PORT
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=58101)
     args = ap.parse_args()
+    PORT = args.port
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"=== wol-lite listening on 127.0.0.1:{args.port} ===", flush=True)
     srv.serve_forever()

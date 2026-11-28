@@ -69,7 +69,7 @@
     </div>
   </div>
   <div class="grid" id="grid"></div>
-  <div class="foot">在线状态读自 ARP 表；“刷新”只给清单设备各发 1 个探测包，不扫全网段；关机后绿灯最长滞后约 2 分钟才转灰（ARP 老化），唤醒/关机后页面会自动追踪 3 分钟；关机经 SSH 发送 poweroff 命令（Linux）</div>
+  <div class="foot">在线状态由 NAS 主动探测（TCP 连接 + 读 ARP），后台每 10 秒巡检一次清单内的主机，不扫全网段；关机后颜色最多滞后约 10 秒；关机经 SSH 发送 poweroff 命令（Linux）</div>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -86,24 +86,39 @@ function toast(msg) {
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function render(devs) {
+  window._devs = devs;
   const g = document.getElementById('grid');
   if (!devs.length) { g.innerHTML = '<div class="card">清单为空，点右上角“＋ 添加主机”</div>'; return; }
   g.innerHTML = devs.map((d, i) => `
-    <div class="card">
+    <div class="card" data-mac="${esc(d.mac)}">
       <button class="edit" title="编辑" onclick="editDev(event, ${i})">✎</button>
       <button class="del" title="删除" onclick="delDev(event, ${i})">×</button>
       <div class="name"><span class="dot ${d.online ? 'on' : ''}"></span>${esc(d.hostname || d.mac)}</div>
       <div class="meta">${esc(d.ip || '')}<br>${esc(d.mac)}</div>
       <div class="act">
-        <button class="btn-wake" id="w${i}" onclick="wake(${i}, this)" ${d.online ? 'disabled title="已在网"' : ''}>${d.online ? '已在网' : '唤醒'}</button>
-        ${d.ip ? `<button class="btn-sd" id="s${i}" onclick="sd(${i}, this)" title="SSH 关机（Linux）">关机</button>` : ''}
+        <button class="btn-wake" onclick="wake(${i}, this)">唤醒</button>
+        ${d.ip ? `<button class="btn-sd" onclick="sd(${i}, this)" title="SSH 关机（Linux）">关机</button>` : ''}
       </div>
     </div>`).join('');
-  window._devs = devs;
+}
+
+// 只改状态灯与按钮文字，不重绘卡片列表（避免打断用户点击/编辑）
+function applyOnline(mac, online) {
+  const card = document.querySelector(`.card[data-mac="${mac}"]`);
+  if (!card) return;
+  const dot = card.querySelector('.dot');
+  if (dot) dot.classList.toggle('on', !!online);
+  const w = card.querySelector('.btn-wake');
+  if (w) w.textContent = online ? '已在网' : '唤醒';
 }
 async function load() {
-  try { render(await api('api/devices')); }
-  catch (e) { toast('加载失败: ' + e.message); }
+  try {
+    const devs = await api('api/devices');
+    (window._devs || []).length === devs.length
+      ? devs.forEach(d => applyOnline(d.mac, d.online))
+      : render(devs);
+    window._devs = devs;
+  } catch (e) { toast('加载失败: ' + e.message); }
 }
 async function wake(i, btn) {
   const d = (window._devs || [])[i]; if (!d) return;
@@ -111,8 +126,9 @@ async function wake(i, btn) {
   try {
     await api('api/wake', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) });
     toast(`已唤醒 ${d.hostname || d.mac}（魔法包已发出，开机约需 1 分钟上线）`);
-    startWatch(d.mac, true, 180000);
-  } catch (e) { toast('唤醒失败: ' + e.message); btn.disabled = false; btn.textContent = '唤醒'; }
+    startWatch(d.mac, true, 300000);
+  } catch (e) { toast('唤醒失败: ' + e.message); }
+  btn.disabled = false; btn.textContent = '唤醒';
 }
 async function sd(i, btn) {
   const d = (window._devs || [])[i]; if (!d) return;
@@ -121,15 +137,19 @@ async function sd(i, btn) {
   try {
     await api('api/shutdown', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac: d.mac }) });
     toast(`已对 ${d.hostname || d.mac} 执行关机`);
-    startWatch(d.mac, false, 240000);
+    startWatch(d.mac, false, 300000);
   } catch (e) { toast('关机失败: ' + e.message); }
   btn.disabled = false; btn.textContent = '关机';
 }
 async function refreshStatus() {
   const b = document.getElementById('refresh');
   b.disabled = true; b.textContent = '刷新中…';
-  try { render(await api('api/refresh', { method: 'POST' })); }
-  catch (e) { toast('刷新失败: ' + e.message); }
+  try {
+    const devs = await api('api/refresh', { method: 'POST' });
+    devs.forEach(d => applyOnline(d.mac, d.online));
+    window._devs = devs;
+    toast('已重新探测清单内主机');
+  } catch (e) { toast('刷新失败: ' + e.message); }
   b.disabled = false; b.textContent = '刷新状态';
 }
 // —— 主机增删改（表单模式：add 或 edit，edit 时记住原 MAC 用于定位）——
@@ -193,23 +213,23 @@ async function delDev(ev, i) {
   } catch (e) { toast('删除失败: ' + e.message); }
 }
 load();
-setInterval(load, 30000);   // 纯读 ARP，无网络副作用
+setInterval(load, 10000);   // 后端每 10 秒巡检一次，前端跟着取结果（只带 MAC，不带密码）
 
-// —— 唤醒/关机后的自动追踪：每 10s 触发一次带探测的刷新，目标状态达成或 3 分钟超时即停 ——
+// —— 唤醒/关机后的自动追踪：页面不可见时浏览器会节流定时器，用长轮询 + 可见性判断兜住 ——
 window._watch = window._watch || {};
 function startWatch(mac, expectOnline, ms) {
-  clearInterval(window._watch[mac]);
+  clearTimeout(window._watch[mac]);
   const t0 = Date.now();
-  window._watch[mac] = setInterval(async () => {
-    if (Date.now() - t0 > ms) { clearInterval(window._watch[mac]); return; }
+  window._watch[mac] = setTimeout(async () => {
+    if (Date.now() - t0 > ms) return;
     try {
-      const devs = await api('api/refresh', { method: 'POST' });
-      render(devs);
-      const d = devs.find(x => x.mac === mac);
-      if (d && d.online === expectOnline) clearInterval(window._watch[mac]);
-    } catch (e) { /* 瞬断忽略，下轮再试 */ }
-  }, 10000);
+      const r = await api('api/probe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mac }) });
+      applyOnline(mac, r.online);
+      if (r.online !== expectOnline) startWatch(mac, expectOnline, ms);
+    } catch (e) { startWatch(mac, expectOnline, ms); }
+  }, 4000);
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
 </script>
 </body>
 </html>
